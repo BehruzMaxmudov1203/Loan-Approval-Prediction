@@ -1,147 +1,135 @@
-"""
-Loan Approval Prediction - Model Training Pipeline
-Author: Behruz
-Description:
-    Preprocesses data, trains classification algorithms (Logistic Regression,
-    Random Forest, Support Vector Machine), evaluates performance metrics,
-    and saves serialized models for deployment.
-"""
+"""Train and evaluate a reproducible loan approval benchmark."""
 
-import os
-import pickle
 import argparse
+import hashlib
+import json
+from importlib.metadata import version
+from io import BytesIO
+from pathlib import Path
+import platform
+import sys
+from tempfile import TemporaryDirectory
+import warnings
+
+import joblib
 import pandas as pd
-import numpy as np
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
 
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
-from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.svm import SVC
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, classification_report
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.evaluation import evaluate
+from src.pipelines import BASELINE, build_models
+from src.schema import LABELS, load_dataset
 
-def load_and_preprocess_data(data_path: str):
-    """Loads dataset and performs imputation and categorical encoding."""
-    if not os.path.exists(data_path):
-        raise FileNotFoundError(f"Data file not found at: {data_path}")
-
-    print(f"[*] Loading data from: {data_path}")
-    df = pd.read_csv(data_path)
-
-    if 'Loan_ID' in df.columns:
-        df = df.drop(columns=['Loan_ID'])
-
-    # 1. Missing values imputation
-    # Mode for categorical
-    cat_cols = ['Gender', 'Married', 'Dependents', 'Self_Employed', 'Credit_History']
-    for col in cat_cols:
-        if col in df.columns:
-            df[col] = df[col].fillna(df[col].mode()[0])
-
-    # Median for numerical
-    num_cols = ['LoanAmount', 'Loan_Amount_Term']
-    for col in num_cols:
-        if col in df.columns:
-            df[col] = df[col].fillna(df[col].median())
-
-    # Format Dependents ('3+' -> '3')
-    if 'Dependents' in df.columns:
-        df['Dependents'] = df['Dependents'].replace('3+', '3')
-
-    # 2. Categorical Label Encoding
-    encoders = {}
-    categorical_cols = ['Gender', 'Married', 'Dependents', 'Education', 'Self_Employed', 'Property_Area', 'Loan_Status']
-    for col in categorical_cols:
-        if col in df.columns:
-            le = LabelEncoder()
-            df[col] = le.fit_transform(df[col])
-            encoders[col] = le
-
-    X = df.drop(columns=['Loan_Status'])
-    y = df['Loan_Status']
-
-    return X, y, encoders
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DATA = ROOT / "data/raw/loan_data.csv"
+SCORING = {"macro_f1": "f1_macro", "average_precision": "average_precision",
+           "roc_auc": "roc_auc", "accuracy": "accuracy"}
 
 
-def train_models(X_train, y_train, models_dir: str):
-    """Trains classification models and serializes them."""
-    os.makedirs(models_dir, exist_ok=True)
-    trained_models = {}
-
-    print("\n[*] Training Logistic Regression...")
-    lr = LogisticRegression(max_iter=1000, random_state=42)
-    lr.fit(X_train, y_train)
-    trained_models["Logistic Regression"] = lr
-
-    print("[*] Training Random Forest Classifier...")
-    rf = RandomForestClassifier(n_estimators=100, random_state=42)
-    rf.fit(X_train, y_train)
-    trained_models["Random Forest"] = rf
-
-    # Save primary production model
-    rf_model_path = os.path.join(models_dir, "loan_approval_model.pkl")
-    with open(rf_model_path, "wb") as f:
-        pickle.dump(rf, f)
-    print(f"    -> Saved production model to: {rf_model_path}")
-
-    lr_model_path = os.path.join(models_dir, "logistic_regression.pkl")
-    with open(lr_model_path, "wb") as f:
-        pickle.dump(lr, f)
-
-    return trained_models
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def evaluate(models, X_test, y_test):
-    """Evaluates and prints classification performance."""
-    print("\n" + "=" * 55)
-    print(f"{'MODEL PERFORMANCE EVALUATION':^55}")
-    print("=" * 55)
+def train(data_path, output_dir, seed=42):
+    if output_dir.exists():
+        raise FileExistsError(f"Output exists: {output_dir}. Choose a new run directory.")
 
-    results = []
-    for name, model in models.items():
-        y_pred = model.predict(X_test)
-        acc = accuracy_score(y_test, y_pred)
-        prec = precision_score(y_test, y_pred)
-        rec = recall_score(y_test, y_pred)
-        f1 = f1_score(y_test, y_pred)
+    data = data_path.read_bytes()
+    features, target, ids = load_dataset(BytesIO(data))
+    development, holdout = train_test_split(
+        features.index, test_size=0.2, random_state=seed, stratify=target
+    )
+    x_dev, y_dev = features.loc[development], target.loc[development]
+    x_test, y_test = features.loc[holdout], target.loc[holdout]
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+    folds = list(cv.split(x_dev, y_dev))
+    models = build_models(seed)
+    metrics = {"positive_class": "Y", "confusion_matrix_order": ["N", "Y"],
+               "development_rows": len(development), "holdout_rows": len(holdout), "models": {}}
+    results = metrics["models"]
+    manifest = {
+        "dataset_sha256": hashlib.sha256(data).hexdigest(),
+        "python": platform.python_version(),
+        "packages": {name: version(name) for name in
+                     ("numpy", "scipy", "pandas", "scikit-learn", "joblib", "matplotlib")},
+        "seed": seed,
+        "holdout_fraction": 0.2,
+        "selection_rule": "Highest mean development CV macro F1, then approval average precision",
+        "label_encoding": LABELS,
+        "development_ids": ids.loc[development].tolist(),
+        "holdout_ids": ids.loc[holdout].tolist(),
+        "cv_validation_ids": [ids.loc[development[validation]].tolist() for _, validation in folds],
+        "models": {},
+    }
+    metrics["run"] = {key: manifest[key] for key in ("dataset_sha256", "python", "packages",
+                                                     "seed", "holdout_fraction", "selection_rule")}
 
-        results.append({
-            "Model": name,
-            "Accuracy": f"{acc * 100:.2f}%",
-            "Precision": f"{prec * 100:.2f}%",
-            "Recall": f"{rec * 100:.2f}%",
-            "F1-Score": f"{f1 * 100:.2f}%"
-        })
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".loan-training-", dir=output_dir.parent) as temp_dir:
+        run_dir = Path(temp_dir) / "run"
+        models_dir = run_dir / "models"
+        models_dir.mkdir(parents=True)
+        predictions = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ConvergenceWarning)
+            for name, model in models.items():
+                cv_result = cross_validate(model, x_dev, y_dev, cv=folds,
+                                           scoring=SCORING, error_score="raise")
+                results[name] = {"cv": {
+                    key: {"mean": float(cv_result[f"test_{key}"].mean()),
+                          "std": float(cv_result[f"test_{key}"].std(ddof=1)),
+                          "folds": cv_result[f"test_{key}"].tolist()}
+                    for key in SCORING
+                }}
 
-    results_df = pd.DataFrame(results)
-    print(results_df.to_string(index=False))
-    print("=" * 55)
+            selected = max(
+                (name for name in models if name != BASELINE),
+                key=lambda name: (results[name]["cv"]["macro_f1"]["mean"],
+                                  results[name]["cv"]["average_precision"]["mean"]),
+            )
+            metrics["selected_model"] = selected
+            manifest["selected_model"] = selected
+
+            for name, model in models.items():
+                model.fit(x_dev, y_dev)
+                report, labels, scores, score_type = evaluate(model, x_test, y_test)
+                results[name]["holdout"] = report
+                artifact = models_dir / f"{name}.joblib"
+                joblib.dump(model, artifact)
+                numeric = model.named_steps["preprocess"].named_transformers_["numeric"]
+                manifest["models"][name] = {
+                    "artifact": str(artifact.relative_to(run_dir)),
+                    "score_type": score_type,
+                    "parameters": model.named_steps["classifier"].get_params(),
+                    "numeric_scaling": "scale" in numeric.named_steps,
+                }
+                predictions.append(pd.DataFrame({
+                    "loan_id": ids.loc[holdout].to_numpy(), "model": name,
+                    "actual": y_test.to_numpy(), "predicted": labels, "approval_score": scores,
+                }))
+
+        write_json(run_dir / "metrics.json", metrics)
+        write_json(run_dir / "manifest.json", manifest)
+        pd.concat(predictions, ignore_index=True).to_csv(run_dir / "predictions.csv", index=False)
+        run_dir.rename(output_dir)
+    return metrics
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train Loan Approval Prediction Models")
-    parser.add_argument("--data", type=str, default="data/loan_data.csv", help="Path to CSV dataset")
-    parser.add_argument("--models_dir", type=str, default="models", help="Directory to save models")
-    parser.add_argument("--test_size", type=float, default=0.2, help="Test split ratio")
-    parser.add_argument("--random_state", type=int, default=42, help="Random seed")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "artifacts/benchmark")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-
-    # Preprocess
-    X, y, encoders = load_and_preprocess_data(args.data)
-
-    # Train / Test Split
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=args.test_size, random_state=args.random_state, stratify=y
-    )
-    print(f"[*] Training samples: {X_train.shape[0]}, Test samples: {X_test.shape[0]}")
-
-    # Train
-    models = train_models(X_train, y_train, args.models_dir)
-
-    # Evaluate
-    evaluate(models, X_test, y_test)
-    print("\n[✔] Training pipeline completed successfully!")
+    try:
+        metrics = train(args.data, args.output_dir, args.seed)
+    except (OSError, ValueError, ConvergenceWarning) as error:
+        parser.exit(1, f"{error}\n")
+    print(f"Selected by development CV: {metrics['selected_model']}")
+    print(f"Saved benchmark to {args.output_dir}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+{
+  "Gender": "Female",
+  "Married": "No",
+  "Dependents": "3+",
+  "Education": "Graduate",
+  "Self_Employed": null,
+  "ApplicantIncome": 5600,
+  "CoapplicantIncome": 0,
+  "LoanAmount": 135,
+  "Loan_Amount_Term": 360,
+  "Credit_History": 1,
+  "Property_Area": "Semiurban"
+}
